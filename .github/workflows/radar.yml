@@ -1,0 +1,53 @@
+name: Mühendislik Radar
+
+on:
+  workflow_dispatch: {}        # elle veya API/dış tetikleyiciyle
+  schedule:
+    - cron: "0 6 * * *"        # 09:00 TSİ
+    - cron: "0 18 * * *"       # 21:00 TSİ
+
+permissions:
+  contents: write
+
+concurrency:                   # iki çalışma aynı anda seen_items.json'a yazmasın
+  group: radar
+  cancel-in-progress: false
+
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Paketleri kur
+        run: pip install -r requirements.txt
+
+      - name: Radar'ı çalıştır
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TOPIC_MAP_JSON: ${{ secrets.TOPIC_MAP_JSON }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
+          TZ: Europe/Istanbul    # "bugünün tarihi" Türkiye saatine göre
+        run: python -u main.py
+
+      - name: seen_items.json değiştiyse commit + push
+        if: always()
+        run: |
+          if [ -z "$(git status --porcelain -- seen_items.json)" ]; then
+            echo "seen_items.json değişmedi."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add seen_items.json
+          git commit -m "chore: seen_items.json güncellendi [skip ci]"
+          git pull --rebase --autostash
+          git push
