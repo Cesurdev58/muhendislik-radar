@@ -179,7 +179,7 @@ _TR_CHARS = set("çğışöüÇĞİŞÖÜ")
 
 # Belirgin Fransızca/Hollandaca ilan işaretleri (başlıkta)
 FR_NL_RE = re.compile(
-    r"^\s*stage\b|\bstage\s*:|\balternance\b|\binspecteur\b|\bstagiaire?\b|\bstagiair\b|"
+    r"^\s*stage\b|\bstage\s*[:\-–]|\balternance\b|\binspecteur\b|\bstagiaire?\b|\bstagiair\b|"
     r"\bafstudeer|\bvacature\b|\bmedewerker\b|\bh/f\b|\bf/h\b|\bm/v/x\b|\bm/v\b|"
     r"\bingénieur|\bdéveloppeur|\bchargé\b|\bassistant\(e\)", re.I)
 
