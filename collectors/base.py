@@ -45,6 +45,22 @@ class Item:
         self.url = normalize_url(self.url)
         self.uid = make_uid(self.url)
 
+    @property
+    def tkey(self) -> str | None:
+        """Kaynak + normalize başlık anahtarı (aynı ilanın farklı URL'lerini yakalar).
+        Başlık çok kısa/genelse None (yanlış birleştirmeyi önlemek için)."""
+        t = normalize_title(self.title)
+        if len(t) < 12:
+            return None
+        return hashlib.sha256(f"{self.source}|{t}".encode("utf-8")).hexdigest()
+
+
+def normalize_title(title: str) -> str:
+    """Küçük harf, Türkçe karakter sadeleştirme, noktalama/boşluk birleştirme."""
+    t = (title or "").replace("İ", "i").replace("I", "ı").lower()
+    t = t.translate(str.maketrans("çğıöşüâîû", "cgiosuaiu"))
+    return " ".join(re.findall(r"[a-z0-9]+", t))
+
 
 def clean_ws(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip()

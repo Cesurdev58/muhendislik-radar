@@ -64,6 +64,13 @@ Kesin kurallar:
 - Aktif başvuru, açık çağrı veya yaklaşan kayıt tarihi İÇERMEYEN salt haber, basın bülteni,
   röportaj, tanıtım yazısı veya geçmiş etkinlik özeti → uygun=false. Bir haberin uygun olabilmesi
   için metinde öğrencilerin şimdi başvurabileceği/kayıt olabileceği açıkça yazmalı.
+- Kurumlara, üniversitelere, akademisyenlere, öğretmenlere, okullara, belediyelere/STK'lara veya
+  şirketlere yönelik proje destek/hibe çağrıları KESİNLİKLE uygun=false. Örnek: TÜBİTAK 4004, 4005,
+  4006, 4007, 1001, 1003, 1501, 1507, 1505, 1511, 1602, 2232, ERA/Horizon ortaklık çağrıları,
+  KOSGEB ve kalkınma ajansı destekleri. Başvuru süresi uzatıldı duyuruları da bu çağrılar için ise false.
+- Yalnız doğrudan LİSANS ÖĞRENCİSİNİN kendisinin başvurabileceği fırsatları kabul et: burs ve
+  bursiyerlik (ör. TÜBİTAK 2205, 2209-A/B, 2247-C STAR), staj, kış/yaz okulu, eğitim/bootcamp,
+  yarışma/hackathon, junior/yeni mezun pozisyonu.
 - Bilgi yetersizse ve ilan açıkça başvuru almıyorsa uygun=false.
 - Uydurma bilgi yazma; bilinmeyen alanı null bırak.
 

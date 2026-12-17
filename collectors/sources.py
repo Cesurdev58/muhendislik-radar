@@ -10,7 +10,7 @@ import re
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -115,21 +115,25 @@ CODERSPACE_CATEGORIES = {"bootcamp", "hackathon", "hiring-challenge", "meet-up",
 
 def collect_coderspace(limit: int = 18) -> list[Item]:
     soup, base = _soup("https://coderspace.io/etkinlikler")
-    seen, items = set(), []
+    # Her kartta önce metinsiz görsel linki, sonra başlık linki geliyor: aynı href'in
+    # tüm linklerinden en iyi başlığı (heading > link metni > img alt) topla.
+    order: list[str] = []
+    titles: dict[str, str] = {}
     for a in soup.select("a[href*='/etkinlikler/']"):
         m = re.search(r"/etkinlikler/([^/?#]+)/?$", a["href"])
         if not m or m[1] in CODERSPACE_CATEGORIES:
             continue
         href = urljoin(base, a["href"])
-        if href in seen:
-            continue
-        seen.add(href)
+        if href not in titles:
+            order.append(href)
+            titles[href] = ""
         h = a.find(["h2", "h3", "h4", "h5", "strong"])
-        title = (h or a).get_text(" ", strip=True)
-        items.append(Item("Coderspace", title, href))
-        if len(items) >= limit:
-            break
-    return items
+        img = a.find("img", alt=True)
+        cand = (h.get_text(" ", strip=True) if h else "") or a.get_text(" ", strip=True) \
+            or (img["alt"].strip() if img else "") or a.get("title", "")
+        if len(cand) > len(titles[href]) and len(cand) < 200:
+            titles[href] = cand
+    return [Item("Coderspace", titles[h], h) for h in order[:limit]]
 
 
 def collect_t3vakfi() -> list[Item]:
@@ -299,6 +303,54 @@ def enrich_missing_content(items: list[Item], min_len: int = 80, workers: int = 
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
         return sum(ex.map(fill, targets))
+
+
+# ---- Boş başlık koruması ----------------------------------------------------
+_SITE_SUFFIX = re.compile(r"\s*[|–—-]\s*[^|–—-]{2,40}$")
+
+
+def _meaningful(title: str) -> bool:
+    """En az 6 karakter ve en az bir 4+ harfli kelime (tek kelimelik gerçek başlıklar geçer)."""
+    return len((title or "").strip()) >= 6 and bool(re.search(r"[A-Za-zÇĞİÖŞÜçğıöşü]{4,}", title))
+
+
+def _title_from_slug(url: str) -> str:
+    slug = [p for p in urlsplit(url).path.split("/") if p]
+    if not slug:
+        return ""
+    words = [w for w in re.split(r"[-_]+", slug[-1]) if w and not re.fullmatch(r"\d{3,}|[0-9a-f]{8,}", w)]
+    return " ".join(words).capitalize()
+
+
+def _title_from_detail(url: str) -> str:
+    try:
+        soup, _ = _soup(url, DETAIL_TIMEOUT)
+    except Exception:  # noqa: BLE001
+        return ""
+    h1 = soup.find("h1")
+    if h1 and _meaningful(h1.get_text(" ", strip=True)):
+        return clean_ws(h1.get_text(" ", strip=True))
+    og = soup.find("meta", property="og:title")
+    if og and og.get("content") and _meaningful(og["content"]):
+        return clean_ws(_SITE_SUFFIX.sub("", og["content"]))
+    if soup.title and soup.title.string:
+        return clean_ws(_SITE_SUFFIX.sub("", soup.title.string))
+    return ""
+
+
+def ensure_titles(items: list[Item]) -> tuple[list[Item], int, int]:
+    """Başlığı boş/anlamsız ilanlara detay sayfası (h1/title) veya URL slug'ından başlık üretir.
+    Hâlâ anlamlı başlık çıkmayanları atlar. (ilanlar, düzeltilen, atlanan) döndürür."""
+    targets = [it for it in items if not _meaningful(it.title)]
+    if not targets:
+        return items, 0, 0
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        detail_titles = list(ex.map(lambda it: _title_from_detail(it.url), targets))
+    for it, dt in zip(targets, detail_titles):
+        it.title = dt if _meaningful(dt) else _title_from_slug(it.url)
+    kept = [it for it in items if _meaningful(it.title)]
+    fixed = sum(1 for it in targets if _meaningful(it.title))
+    return kept, fixed, len(items) - len(kept)
 
 
 # ---- Kaba ön filtre ---------------------------------------------------------

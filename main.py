@@ -22,7 +22,7 @@ load_dotenv(ROOT / ".env")  # mevcut ortam değişkenlerini ezmez (DRY_RUN dış
 import ai_filter  # noqa: E402
 import telegram_client  # noqa: E402
 from collectors.base import Item  # noqa: E402
-from collectors.sources import collect_all, enrich_missing_content, prefilter  # noqa: E402
+from collectors.sources import collect_all, enrich_missing_content, ensure_titles, prefilter  # noqa: E402
 
 SEEN_FILE = ROOT / "seen_items.json"
 SEEN_LIMIT = 2000
@@ -53,10 +53,18 @@ def load_seen() -> list[dict]:
         return []
 
 
-def save_seen(seen: list[dict], new_uids: list[str]) -> None:
+def save_seen(seen: list[dict], new_items: list[Item]) -> None:
+    """Her kayıt: uid (temiz URL özeti), tk (kaynak+başlık özeti, varsa), t (zaman)."""
     now = datetime.now().isoformat(timespec="seconds")
     known = {s["uid"] for s in seen}
-    seen = seen + [{"uid": u, "t": now} for u in new_uids if u not in known]
+    for it in new_items:
+        if it.uid in known:
+            continue
+        known.add(it.uid)
+        rec = {"uid": it.uid, "t": now}
+        if it.tkey:
+            rec["tk"] = it.tkey
+        seen.append(rec)
     seen = seen[-SEEN_LIMIT:]
     tmp = SEEN_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(seen, ensure_ascii=False, indent=0), encoding="utf-8")
@@ -89,17 +97,31 @@ def main() -> int:
     print("\n[1] Kaynaklardan çekilen ilan sayısı")
     for name, items in results.items():
         print(f"  {name:<18} {len(items):>4}" + (f"   HATA: {errors[name]}" if name in errors else ""))
+    collected = [it for items in results.values() for it in items]
+    collected, fixed_titles, dropped_titles = ensure_titles(collected)
+    # Tekilleştirme: aynı URL veya aynı kaynak + aynı normalize başlık (ör. Arbeitnow şehir kopyaları)
     all_items: dict[str, Item] = {}
-    for items in results.values():
-        for it in items:
-            all_items.setdefault(it.uid, it)
-    print(f"  {'TOPLAM (tekil)':<18} {len(all_items):>4}")
+    run_tkeys: set[str] = set()
+    dup_title = 0
+    for it in collected:
+        if it.uid in all_items:
+            continue
+        if it.tkey and it.tkey in run_tkeys:
+            dup_title += 1
+            continue
+        all_items[it.uid] = it
+        if it.tkey:
+            run_tkeys.add(it.tkey)
+    print(f"  {'TOPLAM (tekil)':<18} {len(all_items):>4}   (aynı başlık kopyası: {dup_title},"
+          f" başlığı tamamlanan: {fixed_titles}, başlıksız atlanan: {dropped_titles})")
 
     # 2) Görülenleri çıkar + ön filtre
     seen = load_seen()
     first_run = not seen
     seen_uids = {s["uid"] for s in seen}
-    fresh = [it for it in all_items.values() if it.uid not in seen_uids]
+    seen_tkeys = {s["tk"] for s in seen if s.get("tk")}
+    fresh = [it for it in all_items.values()
+             if it.uid not in seen_uids and not (it.tkey and it.tkey in seen_tkeys)]
     candidates = prefilter(fresh, max_age_days=max_age)
     passed = {c.uid for c in candidates}
     prefiltered_out = [it for it in fresh if it.uid not in passed]
@@ -146,7 +168,7 @@ def main() -> int:
         return 0
 
     tg = telegram_client.from_env()
-    sent_uids = []
+    sent_items: list[Item] = []
     for n, (it, a) in enumerate(selected, 1):
         msg = telegram_client.format_message(it, a)
         threads = telegram_client.resolve_threads(a.konular, topic_map)
@@ -158,14 +180,15 @@ def main() -> int:
             print(f"      → {konu} (thread_id={tid if tid is not None else 'ana sohbet'}): "
                   f"{'gönderildi' if ok_ else 'HATA'}")
         if any(results_):
-            sent_uids.append(it.uid)
+            sent_items.append(it)
     # Görüldü sayılanlar: gönderilenler + uygun olmayanlar. Analiz edilemeyenler sonraki çalışmada tekrar denenir.
     # Taşan uygun ilanlar ilk çalıştırmada eski sayılıp atlanır, sonrakilerde bir sonraki tura kalır.
-    mark = sent_uids + [it.uid for it in rejected]
-    mark += [it.uid for it, _ in ok if it.uid not in sent_uids and first_run]
-    mark += [it.uid for it in prefiltered_out]  # ön filtrede elenenler
+    sent_uids = {it.uid for it in sent_items}
+    mark = sent_items + list(rejected)
+    mark += [it for it, _ in ok if it.uid not in sent_uids and first_run]
+    mark += prefiltered_out  # ön filtrede elenenler
     save_seen(seen, mark)
-    print(f"\nGönderildi: {len(sent_uids)} | seen_items.json kayıt: {min(len(seen) + len(mark), SEEN_LIMIT)}")
+    print(f"\nGönderildi: {len(sent_items)} | seen_items.json kayıt: {len(load_seen())}")
     return 0
 
 
