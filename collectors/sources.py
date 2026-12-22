@@ -1,4 +1,4 @@
-"""9 kaynağın toplayıcıları, detay metni yardımcısı ve kaba ön filtre.
+"""18 kaynağın toplayıcıları, detay metni yardımcısı ve kaba ön filtre.
 
 Her toplayıcı list[Item] döndürür. collect_all() bir kaynak hata verse bile
 diğerlerini çalıştırmaya devam eder.
@@ -240,6 +240,240 @@ def collect_remotive() -> list[Item]:
     return items
 
 
+# --- 2026-12-22'de eklenen kaynaklar -------------------------------------------
+# Not: kart metni bilerek kısa tutulur (<80 karakter); böylece enrich_missing_content
+# yalnız Gemini'ye gidecek ilanların detay sayfasını çeker.
+def _deadline_passed(text: str) -> bool:
+    d = parse_date(text)
+    return bool(d and d < date.today())
+
+
+def _yearless_deadline(text: str, horizon: int = 150) -> date | None:
+    """'03 Ocak' gibi yılsız son başvuru tarihini yaklaşan güne tamamlar. Önümüzdeki
+    `horizon` güne düşmüyorsa geçmiş sayılır (None): '31 Ağustos' Aralık'ta gelecek yıl değildir."""
+    today = date.today()
+    for year in (today.year, today.year + 1):
+        d = parse_date(f"{clean_ws(text)} {year}")
+        if d and today <= d <= today + timedelta(days=horizon):
+            return d
+    return None
+
+
+def collect_youthall() -> list[Item]:
+    """İş/staj ilanları + etkinlikler. Karttaki tarih SON BAŞVURU tarihidir (yayın tarihi değil)."""
+    items = []
+    soup, base = _soup("https://www.youthall.com/tr/is-ilanlari/")
+    for card in soup.select("div.jobs"):
+        a, h = card.select_one("a[href]"), card.select_one(".jobs-content-title")
+        if not a or not h:
+            continue
+        tags = [clean_ws(t.get_text(" ")) for t in card.select(".jobs-tag")]
+        dates = [t for t in tags if parse_date(t)]
+        if not dates or any(_deadline_passed(t) for t in dates):
+            continue  # tarihsiz kartlar eski/kapalı yetenek programı tanıtımları
+        tags = [f"Son başvuru: {t}" if parse_date(t) else t for t in tags]
+        items.append(Item("Youthall", h.get_text(" ", strip=True), urljoin(base, a["href"]),
+                          " · ".join(tags)[:79]))
+    soup, base = _soup("https://www.youthall.com/tr/etkinlikler/")
+    for card in soup.select("article.events-card"):
+        a, h = card.select_one("a[href]"), card.select_one(".events-card__title")
+        if not a or not h:
+            continue
+        dl = card.select_one(".events-card__deadline-val")
+        d = _yearless_deadline(dl.get_text(strip=True)) if dl else None
+        if not d:
+            continue
+        items.append(Item("Youthall", h.get_text(" ", strip=True), urljoin(base, a["href"]),
+                          f"Etkinlik · Son başvuru: {d.isoformat()}"))
+    return items
+
+
+def collect_anbean() -> list[Item]:
+    soup, base = _soup("https://anbeankampus.co/ilanlar/")
+    seen, items = set(), []
+    for card in soup.select("[onclick*='location.href']"):
+        m = re.search(r"location\.href\s*=\s*'(/[^/']+/[^/']+/)'", card["onclick"])
+        if not m or m[1] in seen or m[1].startswith(("/ilanlar/", "/blog/", "/etkinlikler/")):
+            continue
+        h = card.find("h6")
+        seen.add(m[1])
+        fields = [clean_ws(x.get_text(" ")) for x in card.select(".mini-eventCard-dateItem")]
+        dl = next((f.replace("Son Başvuru", "") for f in fields if f.startswith("Son Başvuru")), "")
+        d = _yearless_deadline(dl)
+        if not d:
+            continue
+        kind = next((f.removeprefix("Tür ") for f in fields if f.startswith("Tür ")), "")
+        meta = f"{kind} · Son başvuru: {d.isoformat()}"
+        items.append(Item("AnbeanKampüs", h.get_text(" ", strip=True) if h else "", urljoin(base, m[1]),
+                          meta[:79]))
+    return items
+
+
+def collect_teknofest() -> list[Item]:
+    """Yalnız kartında 'Başvuru Aşaması' yazan (başvurusu açık) yarışmalar."""
+    soup, base = _soup("https://www.teknofest.org/tr/yarismalar/")
+    seen, items = set(), []
+    for card in soup.select(".competitionCard"):
+        a = card.select_one("a[href*='/yarismalar/']")
+        text = clean_ws(card.get_text(" "))
+        if not a or "Başvuru Aşaması" not in text or a["href"] in seen:
+            continue
+        seen.add(a["href"])
+        items.append(Item("TEKNOFEST", clean_ws(text.replace("Başvuru Aşaması", "")),
+                          urljoin(base, a["href"]), "TEKNOFEST yarışması, başvuru aşamasında"))
+    return items
+
+
+CERN_LEVEL_RE = re.compile(r"\b(studentship|student|internship|trainee|graduate)\b", re.I)
+CERN_SKIP_RE = re.compile(r"\b(doctoral|administrat\w*|legal|communication|logistics)\b", re.I)
+
+
+# "Currently, we cannot consider applications from Pakistani, ... and Turkish nationals"
+CERN_NO_TR_RE = re.compile(r"cannot consider applications from[^.]*\bTurkish\b", re.I)
+
+
+def collect_cern() -> list[Item]:
+    """Öğrenci/staj programları. Türk vatandaşlarına kapalı ilanlar elenir; kontenjan
+    yeniden açılırsa ilan metni değişeceği için kendiliğinden gelmeye başlar."""
+    api = "https://api.smartrecruiters.com/v1/companies/CERN/postings"
+    posts = [j for j in _get(f"{api}?limit=100").json().get("content", [])
+             if CERN_LEVEL_RE.search(j.get("name", "")) and not CERN_SKIP_RE.search(j["name"])
+             and not NON_ENG_RE.search(j["name"])]
+
+    def detail(j) -> Item | None:
+        try:
+            sections = _get(f"{api}/{j['id']}", DETAIL_TIMEOUT).json()["jobAd"]["sections"]
+        except Exception as e:  # noqa: BLE001 — uygunluk doğrulanamadı: bu tur atla, sonra yine denenir
+            log.warning("CERN detayı alınamadı %s: %s", j["id"], e)
+            return None
+        text = _html_to_text(" ".join(x.get("text", "") for x in sections.values() if isinstance(x, dict)), 9000)
+        if CERN_NO_TR_RE.search(text):
+            return None
+        # Uygunluk ve son tarih metnin sonlarında: başa al ki 1500 karakter sınırında kaybolmasın.
+        key = " ".join(m[0] for m in re.finditer(
+            r"(Application Deadline:.{0,40}|You are a national of.{0,200}|You (?:have completed|are pursuing).{0,200})", text))
+        return Item("CERN", j["name"], f"https://jobs.smartrecruiters.com/CERN/{j['id']}",
+                    f"CERN · Cenevre, İsviçre · {key} · {text[:900]}", iso_or_raw(j.get("releasedDate")))
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        return [it for it in ex.map(detail, posts) if it]
+
+
+def collect_devpost(pages: int = 1) -> list[Item]:
+    """Herkese açık, çevrimiçi (veya Türkiye'deki) ve başvurusu açık hackathonlar."""
+    items = []
+    for page in range(1, pages + 1):
+        data = _get(f"https://devpost.com/api/hackathons?status[]=open&page={page}").json()
+        for h in data.get("hackathons", []):
+            loc = (h.get("displayed_location") or {}).get("location", "")
+            if h.get("registrations_count", 0) < 300:  # çok küçük/deneme amaçlı etkinlikler
+                continue
+            if h.get("invite_only") or not re.search(r"online|turkey|türkiye|istanbul|ankara", loc, re.I):
+                continue
+            if re.search(r"\bteens?\b|high school|\bk-?12\b", h.get("title", ""), re.I):
+                continue
+            # Detay sayfaları bot korumalı; API alanları tek başına yeterli bilgi veriyor.
+            themes = ", ".join(t.get("name", "") for t in h.get("themes", []))
+            prize = clean_ws(BeautifulSoup(h.get("prize_amount") or "", "html.parser").get_text())
+            items.append(Item("Devpost", h.get("title", ""), h.get("url", ""),
+                              f"Başvuruya açık çevrimiçi hackathon. Düzenleyen: {h.get('organization_name', '')} · "
+                              f"Konum: {loc} · Teslim dönemi: {h.get('submission_period_dates', '')} · "
+                              f"Temalar: {themes} · Ödül: {prize} · Katılım koşulları ilan sayfasında."))
+    return items
+
+
+_DEADLINE_LINE_RE = re.compile(
+    r"[^.!?]{0,80}(?:deadline|last date|closing date|son başvuru|son tarih|başvuru tarih)[^!?]{0,140}", re.I)
+
+
+def _with_deadline(items: list[Item], max_age_days: int = 30) -> list[Item]:
+    """RSS özetinde son tarih yok: detay sayfasındaki son başvuru cümlesini içeriğin başına ekler."""
+    cutoff = (date.today() - timedelta(days=max_age_days)).isoformat()
+
+    def fill(it: Item) -> Item:
+        if it.date >= cutoff:
+            found = [clean_ws(m) for m in _DEADLINE_LINE_RE.findall(fetch_detail_text(it.url, 12000))]
+            found = [m for m in found if re.search(r"\d", m)][:2]
+            if found:
+                it.content = f"{' | '.join(found)} · {it.content}"
+        return it
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        return list(ex.map(fill, items))
+
+
+def collect_erasmusgram() -> list[Item]:
+    return _with_deadline(_rss_items("Erasmusgram", "https://www.erasmusgram.com/feed/"))
+
+
+def collect_oppcorners() -> list[Item]:
+    return _with_deadline(_rss_items("Opportunities Corners", "https://opportunitiescorners.com/feed/"))
+
+
+def collect_ogrencikariyeri() -> list[Item]:
+    return _with_deadline(_rss_items("Öğrenci Kariyeri", "https://ogrencikariyeri.com/feed/"))
+
+
+# --- TÜBİTAK lisans programları: başvuru dönemi takibi ---
+_TUBITAK_BASE = "https://tubitak.gov.tr/tr/burslar/lisans-onlisans/"
+TUBITAK_PROGRAMS = {
+    "TÜBİTAK 2205 Lisans Burs Programı": "burs-programlari/2205-lisans-burs-programi",
+    "TÜBİTAK 2247-C Stajyer Araştırmacı (STAR) Programı":
+        "burs-programlari/2247-c-stajyer-arastirmaci-burs-programi-star",
+    "TÜBİTAK 2209-A Üniversite Öğrencileri Araştırma Projeleri":
+        "destek-programlari/2209-universite-ogrencileri-arastirma-projeleri-destekleme-programi",
+    "TÜBİTAK 2209-B Sanayiye Yönelik Araştırma Projeleri":
+        "destek-programlari/2209-b-universite-ogrencileri-sanayiye-yonelik-arastirma-projeleri-destegi-programi",
+}
+_D = r"\d{1,2}\s+[A-Za-zÇĞİÖŞÜçğıöşü]{4,7}\s+20\d\d"
+_PERIOD_RE = re.compile(rf"({_D})\s*(?:[-–—]\s*)?({_D})")
+_UNTIL_RE = re.compile(rf"({_D}).{{0,45}}?(?:[’']\s*(?:a|e|ya|ye)\s+kadar|tarihine kadar)", re.I)
+
+
+def _open_period(text: str, today: date) -> tuple[date | None, date] | None:
+    """Metindeki başvuru dönemlerinden bugün açık olanı (açılış, kapanış) döndürür; yoksa None."""
+    found = []
+    for m in _PERIOD_RE.finditer(text):
+        # STAR'da akademisyenlerin (proje yürütücüsü) dönemi ayrı: en yakın etiket oysa sayma.
+        before = text[max(0, m.start() - 170):m.start()].lower()
+        if before.rfind("yürütücü") > max(before.rfind("öğrenci"), before.rfind("lisans")):
+            continue
+        start, end = parse_date(m[1]), parse_date(m[2])
+        if start and end and start <= today <= end and (end - start).days <= 120:
+            found.append((start, end))
+    for m in _UNTIL_RE.finditer(text):  # "başvuru süresi ... 23 Kasım 2026 ...'a kadar uzatılmıştır"
+        end = parse_date(m[1])
+        near = text[max(0, m.start() - 160):m.end() + 60].lower()
+        if end and today <= end <= today + timedelta(days=90) and "başvuru" in near:
+            found.append((None, end))
+    return max(found, key=lambda p: p[1]) if found else None
+
+
+def collect_tubitak_burs() -> list[Item]:
+    """Program sayfasındaki tarihlere göre yalnız başvurusu ŞU AN açık programlar. URL'ye eklenen
+    ?donem=<yıl-ay> her dönemi ayrı ilan yapar; böylece sonraki dönem 'görülmüş' sayılmaz."""
+    today = date.today()
+    items, failed = [], []
+    for title, path in TUBITAK_PROGRAMS.items():
+        try:
+            text = fetch_detail_text(_TUBITAK_BASE + path, 40000)
+        except Exception:  # noqa: BLE001
+            text = ""
+        if not text:
+            failed.append(title)
+            continue
+        period = _open_period(text, today)
+        if period:
+            end = period[1]
+            items.append(Item("TÜBİTAK Burs", f"{title} ({end.year}/{end.month:02d} dönemi)",
+                              f"{_TUBITAK_BASE}{path}?donem={end:%Y-%m}",
+                              f"Başvurular ŞU AN AÇIK. Son başvuru: {end.isoformat()}. Doğrudan lisans "
+                              f"öğrencilerine yönelik TÜBİTAK BİDEB programı.", today.isoformat()))
+    if failed:
+        log.warning("TÜBİTAK Burs sayfası okunamadı: %s", ", ".join(failed))
+    return items
+
+
 COLLECTORS = {
     "AB İlan": collect_ab_ilan,
     "TÜBİTAK": collect_tubitak,
@@ -250,6 +484,15 @@ COLLECTORS = {
     "TopTalent": collect_toptalent,
     "Arbeitnow": collect_arbeitnow,
     "Remotive": collect_remotive,
+    "Youthall": collect_youthall,
+    "AnbeanKampüs": collect_anbean,
+    "TEKNOFEST": collect_teknofest,
+    "CERN": collect_cern,
+    "Devpost": collect_devpost,
+    "Erasmusgram": collect_erasmusgram,
+    "Opportunities Corners": collect_oppcorners,
+    "Öğrenci Kariyeri": collect_ogrencikariyeri,
+    "TÜBİTAK Burs": collect_tubitak_burs,
 }
 
 
